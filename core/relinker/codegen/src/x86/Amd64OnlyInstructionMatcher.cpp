@@ -1,11 +1,8 @@
-#include <algorithm>
 #include <codegen/x86/IAmd64OnlyInstructionMatcher.hpp>
 #include <codegen/x86/DecodedInstruction.hpp>
 #include <codegen/x86/Amd64OnlySubstitutionTable.hpp>
 #include <codegen/x86/Sse4aLowering.hpp>
 #include <codegen/x86/Sse4aOperands.hpp>
-#include <codegen/x86/ShaNiLowering.hpp>
-#include <codegen/x86/SystemInstructionLowering.hpp>
 #include <codegen/x86/ClzeroLowering.hpp>
 #include <codegen/x86/ClzeroOperands.hpp>
 #include <codegen/x86/ReciprocalLowering.hpp>
@@ -33,8 +30,9 @@
 #include <codegen/x86/PermuteLowering.hpp>
 #include <codegen/x86/WidenBroadcastLowering.hpp>
 #include <codegen/CodegenException.hpp>
-#include <memory>
+#include <algorithm>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -96,7 +94,7 @@ const Entry& _sha1Entry(const Sha1Operands& operands) {
 }
 
 Amd64OnlyMatch _trampoline(std::string name, const std::size_t length, LoweredBody body, const bool optional = false, const bool window = false) {
-    return Amd64OnlyMatch{std::move(name), length, Amd64OnlyLowering::Trampoline, {}, std::move(body.Bytes), body.ReturnBranchOffset, body.TrailingOffset, std::move(body.RipFixups), optional, std::move(body.Relocations), window};
+    return Amd64OnlyMatch{std::move(name), length, Amd64OnlyLowering::Trampoline, {}, std::move(body.Bytes), body.ReturnBranchOffset, optional, std::move(body.Relocations), window};
 }
 
 void _moveTrailing(StubBodyBuilder& body, std::span<const std::uint8_t> trailing) {
@@ -115,11 +113,8 @@ LoweredBody _outOfLine(const std::size_t length, const std::span<const std::uint
     StubBodyBuilder body;
     emit(body);
     body.Advance(length);
-    const auto trailingOffset = body.Size();
     _moveTrailing(body, trailing);
-    auto result = body.Finish();
-    result.TrailingOffset = trailingOffset;
-    return result;
+    return body.Finish();
 }
 
 Amd64OnlyMatch _inPlace(const Entry& entry, const std::size_t length, std::vector<std::uint8_t> replacement) {
@@ -199,28 +194,18 @@ public:
     ) const override;
 
 private:
-    [[nodiscard]] std::optional<Amd64OnlyMatch> _matchMixedSequence(std::span<const std::span<const std::uint8_t>> instructions, std::span<const std::uint8_t> trailing) const;
     Amd64OnlyTarget _target;
 
     [[nodiscard]] bool _lowersBmi() const { return _target == Amd64OnlyTarget::Rosetta || _target == Amd64OnlyTarget::Avx; }
     Sse4aLowering _lowering;
-    SystemInstructionLowering _systemLowering;
-    ShaNiLowering _shaLowering;
-
-    [[nodiscard]] Amd64OnlyMatch _matchShaNi(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const;
-    [[nodiscard]] static const Entry& _shaEntry(const ShaNiOperands& operands);
-
-    [[nodiscard]] Amd64OnlyMatch _matchSystem(const DecodedInstruction& instr, const Entry& entry, SystemInstruction instruction, std::span<const std::uint8_t> trailing) const;
-    [[nodiscard]] static std::optional<SystemInstruction> _systemInstruction(const DecodedInstruction& instr);
-
-    [[nodiscard]] Amd64OnlyMatch _matchMovnts(const DecodedInstruction& instr, const Entry& entry) const;
-    [[nodiscard]] Amd64OnlyMatch _matchSse4a(const DecodedInstruction& instr, const Entry& entry, const Entry& registerFormEntry, std::span<const std::uint8_t> trailing) const;
     Sha256Lowering _sha256Lowering;
     Sha1Lowering _sha1Lowering;
     ClzeroLowering _clzeroLowering;
     ReciprocalLowering _reciprocalLowering;
     WideStoreLowering _wideStoreLowering;
 
+    [[nodiscard]] Amd64OnlyMatch _matchMovnts(const DecodedInstruction& instr, const Entry& entry) const;
+    [[nodiscard]] Amd64OnlyMatch _matchSse4a(const DecodedInstruction& instr, const Entry& entry, const Entry& registerFormEntry, std::span<const std::uint8_t> trailing) const;
     [[nodiscard]] Amd64OnlyMatch _matchSha256(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const;
     [[nodiscard]] Amd64OnlyMatch _matchSha1(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const;
     [[nodiscard]] Amd64OnlyMatch _matchClzero(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const;
@@ -246,60 +231,6 @@ Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchMovnts(const DecodedInstructio
     return Amd64OnlyMatch{entry.Name, instr.Length, Amd64OnlyLowering::InPlace, std::move(replacement), {}, 0};
 }
 
-const Entry& Amd64OnlyInstructionMatcher::_shaEntry(const ShaNiOperands& operands) {
-    if (operands.ThreeByte3A)
-        return kSha1Rnds4;
-    switch (operands.Opcode) {
-    case Codegen::kShaOpSha1Nexte:
-        return kSha1Nexte;
-    case Codegen::kShaOpSha1Msg1:
-        return kSha1Msg1;
-    case Codegen::kShaOpSha1Msg2:
-        return kSha1Msg2;
-    case Codegen::kShaOpSha256Rnds2:
-        return kSha256Rnds2;
-    case Codegen::kShaOpSha256Msg1:
-        return kSha256Msg1;
-    default:
-        return kSha256Msg2;
-    }
-}
-
-Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchShaNi(const DecodedInstruction& instr, const std::span<const std::uint8_t> trailing) const {
-    const auto memory = instr.IsSha256() ? DecodeSha256(instr.Data, instr.Length).Memory : DecodeSha1(instr.Data, instr.Length).Memory;
-    if ((memory && memory->RipRelative) || instr.OpcodeOffset() > (instr.Data[0] >= 0x40 && instr.Data[0] <= 0x4F ? 1u : 0u))
-        return instr.IsSha256() ? _matchSha256(instr, trailing) : _matchSha1(instr, trailing);
-    const auto operands = DecodeShaNi(instr.Data, instr.Length);
-    const auto& entry = _shaEntry(operands);
-    if (!_shaLowering.CanLower(operands))
-        return _unsupported(entry, instr.Length);
-    auto body = _shaLowering.LowerOutOfLine(std::span<const ShaNiOperands>(&operands, 1), trailing);
-    return Amd64OnlyMatch{entry.Name, instr.Length, Amd64OnlyLowering::Trampoline, {}, std::move(body.Bytes), body.ReturnBranchOffset, body.TrailingOffset, std::move(body.RipFixups)};
-}
-
-std::optional<SystemInstruction> Amd64OnlyInstructionMatcher::_systemInstruction(const DecodedInstruction& instr) {
-    if (instr.IsMonitorx())
-        return SystemInstruction::Monitorx;
-    if (instr.IsMwaitx())
-        return SystemInstruction::Mwaitx;
-    if (instr.IsClzero()) {
-        const auto operands = DecodeClzero(instr.Data, instr.Length);
-        return operands.AddressSize32 ? SystemInstruction::Clzero32 : SystemInstruction::Clzero;
-    }
-    if (instr.IsMcommit())
-        return SystemInstruction::Mcommit;
-    return std::nullopt;
-}
-
-Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchSystem(const DecodedInstruction& instr, const Entry& entry, const SystemInstruction instruction, const std::span<const std::uint8_t> trailing) const {
-    if ((instruction == SystemInstruction::Monitorx || instruction == SystemInstruction::Mwaitx) && !_validWait(instr))
-        return _unsupported(entry, instr.Length);
-    if (instruction != SystemInstruction::Clzero && instruction != SystemInstruction::Clzero32 && trailing.empty())
-        return Amd64OnlyMatch{entry.Name, instr.Length, Amd64OnlyLowering::InPlace, _systemLowering.LowerInPlace(instruction, instr.Length), {}, 0};
-    auto body = _systemLowering.LowerOutOfLine(std::span<const SystemInstruction>(&instruction, 1), trailing);
-    return Amd64OnlyMatch{entry.Name, instr.Length, Amd64OnlyLowering::Trampoline, {}, std::move(body.Bytes), body.ReturnBranchOffset, body.TrailingOffset, std::move(body.RipFixups)};
-}
-
 Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchSse4a(const DecodedInstruction& instr, const Entry& entry, const Entry& registerFormEntry, std::span<const std::uint8_t> trailing) const {
     const auto operands = DecodeSse4a(instr.Data, instr.Length);
     if (!operands.RegisterForm && trailing.empty()) {
@@ -312,17 +243,17 @@ Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchSse4a(const DecodedInstruction
 
 Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchSha256(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const {
     const auto operands = DecodeSha256(instr.Data, instr.Length);
-    return _trampoline(_sha256Entry(operands).Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _sha256Lowering.EmitOutOfLine(body, operands); }));
+    return _trampoline(_sha256Entry(operands).Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _sha256Lowering.EmitOutOfLine(body, operands); }), false, true);
 }
 
 Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchSha1(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const {
     const auto operands = DecodeSha1(instr.Data, instr.Length);
-    return _trampoline(_sha1Entry(operands).Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _sha1Lowering.EmitOutOfLine(body, operands); }));
+    return _trampoline(_sha1Entry(operands).Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _sha1Lowering.EmitOutOfLine(body, operands); }), false, true);
 }
 
 Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchClzero(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const {
     const auto operands = DecodeClzero(instr.Data, instr.Length);
-    return _trampoline(kClzero.Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _clzeroLowering.EmitOutOfLine(body, operands); }));
+    return _trampoline(kClzero.Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _clzeroLowering.EmitOutOfLine(body, operands); }), false, true);
 }
 
 Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchRdpru(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const {
@@ -359,8 +290,6 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::_matchRosetta(const D
         replacement[instr.OpcodeOffset() + 2] &= static_cast<std::uint8_t>(~(1u << X64OpcodeConstants::ModRmRegShift));
         return Amd64OnlyMatch{kRdseed.Name, instr.Length, Amd64OnlyLowering::InPlace, std::move(replacement), {}, 0};
     }
-    if (instr.IsClwb())
-        return _inPlace(kClwb, instr.Length, {});
     if (_target == Amd64OnlyTarget::Rosetta && instr.IsXsaveopt()) {
         std::vector<std::uint8_t> replacement(instr.Data, instr.Data + instr.Length);
         replacement[instr.OpcodeOffset() + 2] &= static_cast<std::uint8_t>(~(2u << X64OpcodeConstants::ModRmRegShift));
@@ -486,7 +415,7 @@ const char* Amd64OnlyInstructionMatcher::_emitOutOfLine(StubBodyBuilder& body, c
 
 const char* Amd64OnlyInstructionMatcher::_emitInPlace(StubBodyBuilder& body, const DecodedInstruction& instr) const {
     if (const auto inPlace = Match(instr.Data, instr.Length); inPlace && inPlace->Lowering == Amd64OnlyLowering::InPlace) {
-        for (const auto* entry : {&kMovntss, &kMovntsd, &kMonitorx, &kMwaitx, &kRdseed, &kClwb}) {
+        for (const auto* entry : {&kMovntss, &kMovntsd, &kMonitorx, &kMwaitx, &kRdseed, &kClwb, &kClflush, &kClflushopt}) {
             if (inPlace->InstructionName != entry->Name)
                 continue;
             const X64InstructionDecoder decoder;
@@ -527,53 +456,6 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::MatchSequence(
 ) const {
     if (instructions.empty())
         return std::nullopt;
-    std::vector<ShaNiOperands> shaSequence;
-    for (const auto& instruction : instructions) {
-        const DecodedInstruction instr{instruction.data(), instruction.size()};
-        if (!instr.IsShaNi()) {
-            shaSequence.clear();
-            break;
-        }
-        const auto memory = instr.IsSha256() ? DecodeSha256(instr.Data, instr.Length).Memory : DecodeSha1(instr.Data, instr.Length).Memory;
-        if ((memory && memory->RipRelative) || instr.OpcodeOffset() > (instr.Data[0] >= 0x40 && instr.Data[0] <= 0x4F ? 1u : 0u)) {
-            shaSequence.clear();
-            break;
-        }
-        const auto operands = DecodeShaNi(instr.Data, instr.Length);
-        if (!_shaLowering.CanLower(operands))
-            return std::nullopt;
-        shaSequence.push_back(operands);
-    }
-    if (!shaSequence.empty()) {
-        auto shaBody = _shaLowering.LowerOutOfLine(shaSequence, trailing);
-        return Amd64OnlyMatch{_shaEntry(shaSequence.front()).Name, instructions.front().size(), Amd64OnlyLowering::Trampoline, {}, std::move(shaBody.Bytes), shaBody.ReturnBranchOffset, shaBody.TrailingOffset, std::move(shaBody.RipFixups)};
-    }
-    std::vector<SystemInstruction> systemSequence;
-    for (const auto& instruction : instructions) {
-        const DecodedInstruction instr{instruction.data(), instruction.size()};
-        if ((instr.IsMonitorx() || instr.IsMwaitx() || instr.IsMcommit()) && !_validWait(instr))
-            return std::nullopt;
-        const auto system = _systemInstruction(instr);
-        if (!system.has_value()) {
-            systemSequence.clear();
-            break;
-        }
-        systemSequence.push_back(*system);
-    }
-    if (!systemSequence.empty()) {
-        const auto& entry = (systemSequence.front() == SystemInstruction::Clzero || systemSequence.front() == SystemInstruction::Clzero32) ? kClzero : (systemSequence.front() == SystemInstruction::Monitorx ? kMonitorx : (systemSequence.front() == SystemInstruction::Mwaitx ? kMwaitx : kMcommit));
-        auto systemBody = _systemLowering.LowerOutOfLine(systemSequence, trailing);
-        return Amd64OnlyMatch{entry.Name, instructions.front().size(), Amd64OnlyLowering::Trampoline, {}, std::move(systemBody.Bytes), systemBody.ReturnBranchOffset, systemBody.TrailingOffset, std::move(systemBody.RipFixups)};
-    }
-    return _matchMixedSequence(instructions, trailing);
-}
-
-std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::_matchMixedSequence(
-    std::span<const std::span<const std::uint8_t>> instructions,
-    std::span<const std::uint8_t> trailing
-) const {
-    if (instructions.empty())
-        return std::nullopt;
     StubBodyBuilder body;
     const char* name = nullptr;
     for (const auto& instruction : instructions) {
@@ -587,13 +469,10 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::_matchMixedSequence(
             name = emitted;
         body.Advance(instr.Length);
     }
-    const auto trailingOffset = body.Size();
     _moveTrailing(body, trailing);
-    auto lowered = body.Finish();
-    lowered.TrailingOffset = trailingOffset;
     const DecodedInstruction first{instructions.front().data(), instructions.front().size()};
     const bool optional = DecodeReciprocal(first.Data, first.Length).has_value() || (_lowersBmi() && (first.IsRdpid() || first.IsRdtscp()));
-    return _trampoline(name, instructions.front().size(), std::move(lowered), optional);
+    return _trampoline(name, instructions.front().size(), body.Finish(), optional);
 }
 
 std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
@@ -604,8 +483,13 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
 ) const {
     const DecodedInstruction instr{data, length};
 
-    if (instr.IsShaNi())
-        return _matchShaNi(instr, trailing);
+    const Entry* flush = instr.IsClflush() ? &kClflush : instr.IsClflushopt() ? &kClflushopt : instr.IsClwb() ? &kClwb : nullptr;
+    if (flush != nullptr) {
+        const auto opcode = instr.Data + instr.OpcodeOffset();
+        if (std::find(instr.Data, opcode, X64OpcodeConstants::PrefixLock) != opcode)
+            throw CodegenException(std::string(flush->Name) + " with a LOCK prefix");
+        return _inPlace(*flush, length, {});
+    }
 
     if (instr.IsMovntss())
         return _matchMovnts(instr, kMovntss);
@@ -619,18 +503,24 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
     if (instr.IsInsertq())
         return _matchSse4a(instr, kInsertq, kInsertqRegisterForm, trailing);
 
+    if (instr.IsSha256())
+        return _matchSha256(instr, trailing);
+
+    if (instr.IsSha1())
+        return _matchSha1(instr, trailing);
+
     if (instr.IsMonitorx())
-        return _matchSystem(instr, kMonitorx, SystemInstruction::Monitorx, trailing);
+        return _validWait(instr) ? _inPlace(kMonitorx, length, {}) : _unsupported(kMonitorx, length);
 
     if (instr.IsMwaitx())
-        return _matchSystem(instr, kMwaitx, SystemInstruction::Mwaitx, trailing);
+        return _validWait(instr) ? _inPlace(kMwaitx, length, std::vector<std::uint8_t>(kPause.Bytes, kPause.Bytes + kPause.Size)) : _unsupported(kMwaitx, length);
 
     if (const auto reciprocal = DecodeReciprocal(data, length)) {
         return _trampoline(_reciprocalEntry(*reciprocal).Name, length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { _reciprocalLowering.EmitOutOfLine(body, *reciprocal); }), true);
     }
 
     if (instr.IsClzero())
-        return _matchSystem(instr, kClzero, *_systemInstruction(instr), trailing);
+        return _matchClzero(instr, trailing);
 
     if (_isClzeroOpcode(instr))
         return _unsupported(kClzero, length);
