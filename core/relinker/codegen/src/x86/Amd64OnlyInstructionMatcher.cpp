@@ -94,7 +94,19 @@ const Entry& _sha1Entry(const Sha1Operands& operands) {
 }
 
 Amd64OnlyMatch _trampoline(std::string name, const std::size_t length, LoweredBody body, const bool optional = false, const bool window = false) {
-    return Amd64OnlyMatch{std::move(name), length, Amd64OnlyLowering::Trampoline, {}, std::move(body.Bytes), body.ReturnBranchOffset, optional, std::move(body.Relocations), window};
+    return Amd64OnlyMatch{
+        std::move(name),
+        length,
+        Amd64OnlyLowering::Trampoline,
+        {},
+        std::move(body.Bytes),
+        body.ReturnBranchOffset,
+        body.TrailingOffset,
+        std::move(body.RipFixups),
+        optional,
+        std::move(body.Relocations),
+        window
+    };
 }
 
 void _moveTrailing(StubBodyBuilder& body, std::span<const std::uint8_t> trailing) {
